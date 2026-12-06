@@ -8,6 +8,11 @@ let cachedSecret = null;
 function getSecret() {
   if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET;
   if (cachedSecret) return cachedSecret;
+
+  if (process.env.VERCEL) {
+    console.warn('[AUTH] WARNING: AUTH_SECRET env var is not set on Vercel. Set AUTH_SECRET in Vercel Project Settings so tokens remain valid across serverless instances.');
+  }
+
   try {
     if (fs.existsSync(SECRET_FILE)) {
       const existing = fs.readFileSync(SECRET_FILE, 'utf-8').trim();
@@ -81,24 +86,33 @@ function verifyToken(token) {
 }
 
 function createAuthMiddleware(db) {
-  function requireAuth(req, res, next) {
-    const header = req.headers.authorization || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
-    const payload = verifyToken(token);
-    if (!payload || !payload.uid) {
-      return res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir. Silakan login kembali.' });
+  async function requireAuth(req, res, next) {
+    try {
+      const header = req.headers.authorization || '';
+      const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
+      const payload = verifyToken(token);
+      if (!payload || !payload.uid) {
+        return res.status(401).json({ error: 'Sesi tidak valid atau telah berakhir. Silakan login kembali.' });
+      }
+
+      const user = await db.get(
+        'SELECT id, username, full_name, role, is_active FROM users WHERE id = ?',
+        [payload.uid]
+      );
+
+      if (!user || Number(user.is_active) !== 1) {
+        return res.status(401).json({ error: 'Akun tidak ditemukan atau telah dinonaktifkan.' });
+      }
+
+      req.user = {
+        ...user,
+        id: Number(user.id),
+        is_active: Number(user.is_active)
+      };
+      next();
+    } catch (err) {
+      next(err);
     }
-
-    const user = db.prepare(
-      'SELECT id, username, full_name, role, is_active FROM users WHERE id = ?'
-    ).get(payload.uid);
-
-    if (!user || user.is_active !== 1) {
-      return res.status(401).json({ error: 'Akun tidak ditemukan atau telah dinonaktifkan.' });
-    }
-
-    req.user = user;
-    next();
   }
 
   function requireAdmin(req, res, next) {
@@ -113,17 +127,17 @@ function createAuthMiddleware(db) {
   return { requireAuth, requireAdmin };
 }
 
-function logAudit(db, user, action, target = '-', details = '') {
+async function logAudit(db, user, action, target = '-', details = '') {
   try {
-    db.prepare(`
-      INSERT INTO audit_logs (username, role, action, target, details)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(
-      user?.username || 'system',
-      user?.role || 'system',
-      action,
-      String(target || '-'),
-      typeof details === 'string' ? details : JSON.stringify(details)
+    await db.run(
+      `INSERT INTO audit_logs (username, role, action, target, details) VALUES (?, ?, ?, ?, ?)`,
+      [
+        user?.username || 'system',
+        user?.role || 'system',
+        action,
+        String(target || '-'),
+        typeof details === 'string' ? details : JSON.stringify(details)
+      ]
     );
   } catch (err) {
     console.error('[AUDIT] Failed to write audit log:', err.message);

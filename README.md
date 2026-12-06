@@ -40,4 +40,18 @@ Akses dashboard di `http://localhost:8080`.
    npm run dev
    ```
    Buka `http://localhost:5173` di browser.
+
+### Opsi 3: Deploy Full-Stack ke Vercel (Serverless + Turso Cloud DB)
+Project ini sudah dilengkapi `vercel.json` dan entrypoint serverless `api/index.js`, serta adapter database dual-mode (`backend/src/db.js`):
+- **Lokal / Docker** (tanpa `TURSO_DATABASE_URL`): otomatis menggunakan file SQLite lokal `backend/data/observability.db`.
+- **Vercel** (dengan `TURSO_DATABASE_URL`): otomatis terhubung ke Turso Cloud (`@libsql/client/web`) dan melakukan auto-seed pada request pertama.
+
+Langkah deploy ke Vercel:
+1. Buat database gratis di [Turso](https://turso.tech/) lalu salin `TURSO_DATABASE_URL` (`libsql://...`) dan `TURSO_AUTH_TOKEN`.
+2. Push repository ini ke GitHub/GitLab/Bitbucket, lalu import project di **Vercel Dashboard** (biarkan Root Directory di root repo `.`).
+3. Tambahkan **Environment Variables** di Vercel Project Settings (lihat `.env.example`):
+   - `AUTH_SECRET`: string acak minimal 32 karakter (wajib agar sesi login tetap valid di serverless).
+   - `TURSO_DATABASE_URL`: URL database Turso Anda.
+   - `TURSO_AUTH_TOKEN`: token autentikasi Turso Anda.
+4. Klik **Deploy**. Vercel akan mem-build `frontend/dist` sebagai static site dan menjalankan seluruh `/api/*` melalui `api/index.js`.
 "# sambalado" 

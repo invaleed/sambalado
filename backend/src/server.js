@@ -20,15 +20,27 @@ const { requireAuth, requireAdmin } = createAuthMiddleware(db);
 app.use(cors());
 app.use(express.json());
 
+const asyncHandler = fn => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+
+// Ensure schema, seed data, and default users exist on first request (Vercel & local)
+app.use('/api', asyncHandler(async (req, res, next) => {
+  await db.ensureInitialized();
+  next();
+}));
+
 const DEFAULT_TOOLS = {
   server: 'SolarWinds', db: 'SolarWinds', network: 'SolarWinds',
   uptime: 'OpenSearch', metrics: 'OpenSearch', event: 'OpenSearch',
   log: 'OpenSearch', trace: 'OpenSearch', biz: 'OpenSearch', rum: 'OpenSearch'
 };
 
-function getMaps() {
-  const policies = db.prepare('SELECT * FROM sla_policies').all();
-  const tools = db.prepare('SELECT * FROM tool_urls').all();
+async function getMaps() {
+  const [policies, tools] = await Promise.all([
+    db.all('SELECT * FROM sla_policies'),
+    db.all('SELECT * FROM tool_urls')
+  ]);
   const policyMap = {};
   const toolUrlMap = {};
   policies.forEach(p => { policyMap[p.criticality] = p.required_level; });
@@ -36,16 +48,25 @@ function getMaps() {
   return { policies, tools, policyMap, toolUrlMap };
 }
 
-function getAllEnrichedApps() {
-  const { policyMap, toolUrlMap } = getMaps();
-  const rows = db.prepare('SELECT * FROM applications ORDER BY app_id ASC').all();
+async function getAllEnrichedApps() {
+  const [{ policyMap, toolUrlMap }, rows] = await Promise.all([
+    getMaps(),
+    db.all('SELECT * FROM applications ORDER BY app_id ASC')
+  ]);
   return rows.map(r => computeAppMetrics(r, policyMap, toolUrlMap));
 }
 
 // ============================================================
-// 0. AUTHENTICATION ENDPOINTS
+// 0. HEALTH & AUTHENTICATION ENDPOINTS
 // ============================================================
-app.post('/api/auth/login', (req, res) => {
+app.get('/api/health', asyncHandler(async (req, res) => {
+  res.json({
+    ok: true,
+    mode: process.env.TURSO_DATABASE_URL ? 'turso' : 'sqlite-local'
+  });
+}));
+
+app.post('/api/auth/login', asyncHandler(async (req, res) => {
   const username = String(req.body?.username || '').trim();
   const password = String(req.body?.password || '');
 
@@ -53,33 +74,39 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(400).json({ error: 'Username dan password wajib diisi.' });
   }
 
-  const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
+  const user = await db.get('SELECT * FROM users WHERE username = ?', [username]);
   if (!user || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: 'Username atau password salah.' });
   }
-  if (user.is_active !== 1) {
+  if (Number(user.is_active) !== 1) {
     return res.status(403).json({ error: 'Akun Anda dinonaktifkan. Hubungi Administrator.' });
   }
 
-  const token = signToken({ uid: user.id, username: user.username, role: user.role });
-  logAudit(db, user, 'LOGIN', user.username, `Login berhasil (${user.role})`);
+  const normalizedUser = {
+    id: Number(user.id),
+    username: user.username,
+    full_name: user.full_name,
+    role: user.role
+  };
+
+  const token = signToken({
+    uid: normalizedUser.id,
+    username: normalizedUser.username,
+    role: normalizedUser.role
+  });
+  await logAudit(db, normalizedUser, 'LOGIN', normalizedUser.username, `Login berhasil (${normalizedUser.role})`);
 
   res.json({
     token,
-    user: {
-      id: user.id,
-      username: user.username,
-      full_name: user.full_name,
-      role: user.role
-    }
+    user: normalizedUser
   });
-});
+}));
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: req.user });
 });
 
-app.post('/api/auth/change-password', requireAuth, (req, res) => {
+app.post('/api/auth/change-password', requireAuth, asyncHandler(async (req, res) => {
   const currentPassword = String(req.body?.current_password || '');
   const newPassword = String(req.body?.new_password || '');
 
@@ -87,26 +114,30 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
     return res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
   }
 
-  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  const row = await db.get('SELECT * FROM users WHERE id = ?', [req.user.id]);
   if (!row || !verifyPassword(currentPassword, row.password_hash)) {
     return res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
   }
 
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), req.user.id);
-  logAudit(db, req.user, 'CHANGE_PASSWORD', req.user.username, 'User mengubah password sendiri');
+  await db.run('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(newPassword), req.user.id]);
+  await logAudit(db, req.user, 'CHANGE_PASSWORD', req.user.username, 'User mengubah password sendiri');
   res.json({ ok: true });
-});
+}));
 
 // ============================================================
 // 1. GET Full Dashboard Analytics + All Entities (All Authenticated Users)
 // ============================================================
-app.get('/api/dashboard', requireAuth, (req, res) => {
-  const apps = getAllEnrichedApps();
+app.get('/api/dashboard', requireAuth, asyncHandler(async (req, res) => {
+  const [apps, rawOb, maps, pastTrends] = await Promise.all([
+    getAllEnrichedApps(),
+    db.all('SELECT * FROM onboarding_items ORDER BY item_id ASC'),
+    getMaps(),
+    db.all('SELECT * FROM monthly_trends ORDER BY period ASC')
+  ]);
+
+  const { policies, tools } = maps;
   const appMap = Object.fromEntries(apps.map(a => [a.app_id, a]));
-  const rawOb = db.prepare('SELECT * FROM onboarding_items ORDER BY item_id ASC').all();
   const onboarding = rawOb.map(item => enrichOnboarding(item, appMap));
-  const { policies, tools } = getMaps();
-  const pastTrends = db.prepare('SELECT * FROM monthly_trends ORDER BY period ASC').all();
 
   const total = apps.length;
   const statusCounts = { 'Blind': 0, 'Partial (<O-0)': 0, 'O-0': 0, 'O-1': 0, 'O-2': 0, 'O-3': 0 };
@@ -283,44 +314,45 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     policies,
     tool_urls: tools
   });
-});
+}));
 
 // ============================================================
 // 2. Applications CRUD (Read: All, Mutate: Admin Only)
 // ============================================================
-app.get('/api/apps', requireAuth, (req, res) => {
-  res.json(getAllEnrichedApps());
-});
+app.get('/api/apps', requireAuth, asyncHandler(async (req, res) => {
+  res.json(await getAllEnrichedApps());
+}));
 
-app.post('/api/apps', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/apps', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const appId = String(b.app_id || '').trim();
   if (!appId) return res.status(400).json({ error: 'App ID wajib diisi.' });
 
-  const existing = db.prepare('SELECT app_id FROM applications WHERE app_id = ?').get(appId);
+  const existing = await db.get('SELECT app_id FROM applications WHERE app_id = ?', [appId]);
   if (existing) {
     return res.status(409).json({ error: `App ID "${appId}" sudah terdaftar.` });
   }
 
   const toolsJson = JSON.stringify({ ...DEFAULT_TOOLS, ...(b.tools || {}) });
-  db.prepare(`
-    INSERT INTO applications (app_id, domain, criticality, owner, server, db, network, uptime, metrics, event, log, trace, biz, rum, tools_json)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    appId, b.domain || 'Supporting', b.criticality || 'Necessary', b.owner || 'Tim SRE',
-    b.server ? 1 : 0, b.db ? 1 : 0, b.network ? 1 : 0, b.uptime ? 1 : 0,
-    b.metrics ? 1 : 0, b.event ? 1 : 0, b.log ? 1 : 0, b.trace ? 1 : 0,
-    b.biz ? 1 : 0, b.rum ? 1 : 0, toolsJson
+  await db.run(
+    `INSERT INTO applications (app_id, domain, criticality, owner, server, db, network, uptime, metrics, event, log, trace, biz, rum, tools_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      appId, b.domain || 'Supporting', b.criticality || 'Necessary', b.owner || 'Tim SRE',
+      b.server ? 1 : 0, b.db ? 1 : 0, b.network ? 1 : 0, b.uptime ? 1 : 0,
+      b.metrics ? 1 : 0, b.event ? 1 : 0, b.log ? 1 : 0, b.trace ? 1 : 0,
+      b.biz ? 1 : 0, b.rum ? 1 : 0, toolsJson
+    ]
   );
 
-  logAudit(db, req.user, 'CREATE_APP', appId, `Domain=${b.domain || 'Supporting'}, Criticality=${b.criticality || 'Necessary'}`);
-  const created = getAllEnrichedApps().find(a => a.app_id === appId);
+  await logAudit(db, req.user, 'CREATE_APP', appId, `Domain=${b.domain || 'Supporting'}, Criticality=${b.criticality || 'Necessary'}`);
+  const created = (await getAllEnrichedApps()).find(a => a.app_id === appId);
   res.status(201).json(created);
-});
+}));
 
-app.put('/api/apps/:appId', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/apps/:appId', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const { appId } = req.params;
-  const existing = db.prepare('SELECT * FROM applications WHERE app_id = ?').get(appId);
+  const existing = await db.get('SELECT * FROM applications WHERE app_id = ?', [appId]);
   if (!existing) return res.status(404).json({ error: 'Aplikasi tidak ditemukan.' });
 
   const b = req.body || {};
@@ -328,66 +360,67 @@ app.put('/api/apps/:appId', requireAuth, requireAdmin, (req, res) => {
   try { existingTools = JSON.parse(existing.tools_json || '{}'); } catch (_) { existingTools = {}; }
   const toolsObj = b.tools ? { ...DEFAULT_TOOLS, ...existingTools, ...b.tools } : existingTools;
 
-  db.prepare(`
-    UPDATE applications SET
+  await db.run(
+    `UPDATE applications SET
       domain = ?, criticality = ?, owner = ?,
       server = ?, db = ?, network = ?, uptime = ?,
       metrics = ?, event = ?, log = ?, trace = ?,
       biz = ?, rum = ?, tools_json = ?, updated_at = CURRENT_TIMESTAMP
-    WHERE app_id = ?
-  `).run(
-    b.domain ?? existing.domain,
-    b.criticality ?? existing.criticality,
-    b.owner ?? existing.owner,
-    b.server !== undefined ? (b.server ? 1 : 0) : existing.server,
-    b.db !== undefined ? (b.db ? 1 : 0) : existing.db,
-    b.network !== undefined ? (b.network ? 1 : 0) : existing.network,
-    b.uptime !== undefined ? (b.uptime ? 1 : 0) : existing.uptime,
-    b.metrics !== undefined ? (b.metrics ? 1 : 0) : existing.metrics,
-    b.event !== undefined ? (b.event ? 1 : 0) : existing.event,
-    b.log !== undefined ? (b.log ? 1 : 0) : existing.log,
-    b.trace !== undefined ? (b.trace ? 1 : 0) : existing.trace,
-    b.biz !== undefined ? (b.biz ? 1 : 0) : existing.biz,
-    b.rum !== undefined ? (b.rum ? 1 : 0) : existing.rum,
-    JSON.stringify(toolsObj),
-    appId
+    WHERE app_id = ?`,
+    [
+      b.domain ?? existing.domain,
+      b.criticality ?? existing.criticality,
+      b.owner ?? existing.owner,
+      b.server !== undefined ? (b.server ? 1 : 0) : Number(existing.server),
+      b.db !== undefined ? (b.db ? 1 : 0) : Number(existing.db),
+      b.network !== undefined ? (b.network ? 1 : 0) : Number(existing.network),
+      b.uptime !== undefined ? (b.uptime ? 1 : 0) : Number(existing.uptime),
+      b.metrics !== undefined ? (b.metrics ? 1 : 0) : Number(existing.metrics),
+      b.event !== undefined ? (b.event ? 1 : 0) : Number(existing.event),
+      b.log !== undefined ? (b.log ? 1 : 0) : Number(existing.log),
+      b.trace !== undefined ? (b.trace ? 1 : 0) : Number(existing.trace),
+      b.biz !== undefined ? (b.biz ? 1 : 0) : Number(existing.biz),
+      b.rum !== undefined ? (b.rum ? 1 : 0) : Number(existing.rum),
+      JSON.stringify(toolsObj),
+      appId
+    ]
   );
 
   const changedKeys = Object.keys(b).join(', ');
-  logAudit(db, req.user, 'UPDATE_APP', appId, `Updated fields: ${changedKeys}`);
-  const updated = getAllEnrichedApps().find(a => a.app_id === appId);
+  await logAudit(db, req.user, 'UPDATE_APP', appId, `Updated fields: ${changedKeys}`);
+  const updated = (await getAllEnrichedApps()).find(a => a.app_id === appId);
   res.json(updated);
-});
+}));
 
-app.delete('/api/apps/:appId', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/apps/:appId', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const { appId } = req.params;
-  const existing = db.prepare('SELECT app_id FROM applications WHERE app_id = ?').get(appId);
+  const existing = await db.get('SELECT app_id FROM applications WHERE app_id = ?', [appId]);
   if (!existing) return res.status(404).json({ error: 'Aplikasi tidak ditemukan.' });
 
-  db.prepare('DELETE FROM applications WHERE app_id = ?').run(appId);
-  logAudit(db, req.user, 'DELETE_APP', appId, 'Menghapus aplikasi dan item onboarding terkait');
+  await db.batch([
+    { sql: 'DELETE FROM onboarding_items WHERE app_id = ?', args: [appId] },
+    { sql: 'DELETE FROM applications WHERE app_id = ?', args: [appId] }
+  ]);
+  await logAudit(db, req.user, 'DELETE_APP', appId, 'Menghapus aplikasi dan item onboarding terkait');
   res.json({ ok: true });
-});
+}));
 
-app.post('/api/apps/bulk-delete', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/apps/bulk-delete', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const appIds = Array.isArray(req.body?.app_ids) ? req.body.app_ids.filter(Boolean) : [];
   if (appIds.length === 0) return res.status(400).json({ error: 'Pilih minimal satu App ID.' });
 
-  const delStmt = db.prepare('DELETE FROM applications WHERE app_id = ?');
-  let deleted = 0;
-  const tx = db.transaction(() => {
-    for (const id of appIds) {
-      const info = delStmt.run(id);
-      deleted += info.changes;
-    }
-  });
-  tx();
+  const stmts = [];
+  for (const id of appIds) {
+    stmts.push({ sql: 'DELETE FROM onboarding_items WHERE app_id = ?', args: [id] });
+    stmts.push({ sql: 'DELETE FROM applications WHERE app_id = ?', args: [id] });
+  }
+  await db.batch(stmts);
 
-  logAudit(db, req.user, 'BULK_DELETE_APP', `${deleted} apps`, appIds.slice(0, 10).join(', '));
-  res.json({ ok: true, deleted });
-});
+  await logAudit(db, req.user, 'BULK_DELETE_APP', `${appIds.length} apps`, appIds.slice(0, 10).join(', '));
+  res.json({ ok: true, deleted: appIds.length });
+}));
 
-app.post('/api/apps/bulk-update', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/apps/bulk-update', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const appIds = Array.isArray(req.body?.app_ids) ? req.body.app_ids.filter(Boolean) : [];
   const patch = req.body?.patch || {};
   if (appIds.length === 0) return res.status(400).json({ error: 'Pilih minimal satu App ID.' });
@@ -415,46 +448,41 @@ app.post('/api/apps/bulk-update', requireAuth, requireAdmin, (req, res) => {
   }
 
   setClauses.push('updated_at = CURRENT_TIMESTAMP');
-  const stmt = db.prepare(`UPDATE applications SET ${setClauses.join(', ')} WHERE app_id = ?`);
+  const sql = `UPDATE applications SET ${setClauses.join(', ')} WHERE app_id = ?`;
 
-  let updated = 0;
-  const tx = db.transaction(() => {
-    for (const id of appIds) {
-      const info = stmt.run(...params, id);
-      updated += info.changes;
-    }
-  });
-  tx();
+  await db.batch(appIds.map(id => ({ sql, args: [...params, id] })));
 
-  logAudit(db, req.user, 'BULK_UPDATE_APP', `${updated} apps`, JSON.stringify(patch));
-  res.json({ ok: true, updated });
-});
+  await logAudit(db, req.user, 'BULK_UPDATE_APP', `${appIds.length} apps`, JSON.stringify(patch));
+  res.json({ ok: true, updated: appIds.length });
+}));
 
 // ============================================================
 // 3. Onboarding Tracker CRUD (Read: All, Mutate: Admin Only)
 // ============================================================
-app.get('/api/onboarding', requireAuth, (req, res) => {
-  const apps = getAllEnrichedApps();
+app.get('/api/onboarding', requireAuth, asyncHandler(async (req, res) => {
+  const [apps, rows] = await Promise.all([
+    getAllEnrichedApps(),
+    db.all('SELECT * FROM onboarding_items ORDER BY item_id ASC')
+  ]);
   const appMap = Object.fromEntries(apps.map(a => [a.app_id, a]));
-  const rows = db.prepare('SELECT * FROM onboarding_items ORDER BY item_id ASC').all();
   res.json(rows.map(r => enrichOnboarding(r, appMap)));
-});
+}));
 
-app.post('/api/onboarding', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/onboarding', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const b = req.body || {};
   const appId = String(b.app_id || '').trim();
   if (!appId || !b.target_level || !b.target_date) {
     return res.status(400).json({ error: 'App ID, Target Level, dan Due Date wajib diisi.' });
   }
 
-  const appExists = db.prepare('SELECT app_id FROM applications WHERE app_id = ?').get(appId);
+  const appExists = await db.get('SELECT app_id FROM applications WHERE app_id = ?', [appId]);
   if (!appExists) {
     return res.status(404).json({ error: `Aplikasi "${appId}" tidak ditemukan.` });
   }
 
   let itemId = String(b.item_id || '').trim();
   if (!itemId) {
-    const rows = db.prepare('SELECT item_id FROM onboarding_items').all();
+    const rows = await db.all('SELECT item_id FROM onboarding_items');
     const maxNum = rows.reduce((max, r) => {
       const m = /^OB-(\d+)$/i.exec(r.item_id);
       return m ? Math.max(max, Number(m[1])) : max;
@@ -462,127 +490,137 @@ app.post('/api/onboarding', requireAuth, requireAdmin, (req, res) => {
     itemId = `OB-${String(maxNum + 1).padStart(3, '0')}`;
   }
 
-  const dup = db.prepare('SELECT item_id FROM onboarding_items WHERE item_id = ?').get(itemId);
+  const dup = await db.get('SELECT item_id FROM onboarding_items WHERE item_id = ?', [itemId]);
   if (dup) return res.status(409).json({ error: `Item ID "${itemId}" sudah ada.` });
 
-  db.prepare(`
-    INSERT INTO onboarding_items (item_id, app_id, target_level, gap_components, target_date, status)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(itemId, appId, b.target_level, b.gap_components || '-', b.target_date, b.status || 'Backlog');
+  await db.run(
+    `INSERT INTO onboarding_items (item_id, app_id, target_level, gap_components, target_date, status)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [itemId, appId, b.target_level, b.gap_components || '-', b.target_date, b.status || 'Backlog']
+  );
 
-  logAudit(db, req.user, 'CREATE_ONBOARDING', itemId, `App=${appId}, Target=${b.target_level}`);
+  await logAudit(db, req.user, 'CREATE_ONBOARDING', itemId, `App=${appId}, Target=${b.target_level}`);
   res.status(201).json({ ok: true, item_id: itemId });
-});
+}));
 
-app.put('/api/onboarding/:itemId', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/onboarding/:itemId', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const { itemId } = req.params;
-  const existing = db.prepare('SELECT * FROM onboarding_items WHERE item_id = ?').get(itemId);
+  const existing = await db.get('SELECT * FROM onboarding_items WHERE item_id = ?', [itemId]);
   if (!existing) return res.status(404).json({ error: 'Item onboarding tidak ditemukan.' });
 
   const b = req.body || {};
   const nextAppId = b.app_id ?? existing.app_id;
   if (nextAppId !== existing.app_id) {
-    const appExists = db.prepare('SELECT app_id FROM applications WHERE app_id = ?').get(nextAppId);
+    const appExists = await db.get('SELECT app_id FROM applications WHERE app_id = ?', [nextAppId]);
     if (!appExists) return res.status(404).json({ error: `Aplikasi "${nextAppId}" tidak ditemukan.` });
   }
 
-  db.prepare(`
-    UPDATE onboarding_items SET app_id = ?, target_level = ?, gap_components = ?, target_date = ?, status = ?
-    WHERE item_id = ?
-  `).run(
-    nextAppId,
-    b.target_level ?? existing.target_level,
-    b.gap_components ?? existing.gap_components,
-    b.target_date ?? existing.target_date,
-    b.status ?? existing.status,
-    itemId
+  await db.run(
+    `UPDATE onboarding_items SET app_id = ?, target_level = ?, gap_components = ?, target_date = ?, status = ?
+     WHERE item_id = ?`,
+    [
+      nextAppId,
+      b.target_level ?? existing.target_level,
+      b.gap_components ?? existing.gap_components,
+      b.target_date ?? existing.target_date,
+      b.status ?? existing.status,
+      itemId
+    ]
   );
 
-  logAudit(db, req.user, 'UPDATE_ONBOARDING', itemId, `Status=${b.status ?? existing.status}`);
+  await logAudit(db, req.user, 'UPDATE_ONBOARDING', itemId, `Status=${b.status ?? existing.status}`);
   res.json({ ok: true });
-});
+}));
 
-app.delete('/api/onboarding/:itemId', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/onboarding/:itemId', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const { itemId } = req.params;
-  const existing = db.prepare('SELECT item_id FROM onboarding_items WHERE item_id = ?').get(itemId);
+  const existing = await db.get('SELECT item_id FROM onboarding_items WHERE item_id = ?', [itemId]);
   if (!existing) return res.status(404).json({ error: 'Item onboarding tidak ditemukan.' });
 
-  db.prepare('DELETE FROM onboarding_items WHERE item_id = ?').run(itemId);
-  logAudit(db, req.user, 'DELETE_ONBOARDING', itemId, 'Menghapus task onboarding');
+  await db.run('DELETE FROM onboarding_items WHERE item_id = ?', [itemId]);
+  await logAudit(db, req.user, 'DELETE_ONBOARDING', itemId, 'Menghapus task onboarding');
   res.json({ ok: true });
-});
+}));
 
 // ============================================================
 // 4. Policy SLA & Tool Base URL Settings (Admin Only)
 // ============================================================
-app.put('/api/policies', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/policies', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const { policies, tool_urls } = req.body || {};
-  const tx = db.transaction(() => {
-    if (Array.isArray(policies)) {
-      const stmt = db.prepare('UPDATE sla_policies SET required_level = ?, rationale = ? WHERE criticality = ?');
-      policies.forEach(p => stmt.run(p.required_level, p.rationale ?? '', p.criticality));
-    }
-    if (Array.isArray(tool_urls)) {
-      const stmt = db.prepare('UPDATE tool_urls SET base_url = ?, scope = ? WHERE tool_name = ?');
-      tool_urls.forEach(t => stmt.run(t.base_url, t.scope ?? '', t.tool_name));
-    }
-  });
-  tx();
-  logAudit(db, req.user, 'UPDATE_POLICY', 'SLA & Tool URLs', 'Memperbarui konfigurasi Policy SLA dan Base URL');
+  const stmts = [];
+  if (Array.isArray(policies)) {
+    policies.forEach(p => {
+      stmts.push({
+        sql: 'UPDATE sla_policies SET required_level = ?, rationale = ? WHERE criticality = ?',
+        args: [p.required_level, p.rationale ?? '', p.criticality]
+      });
+    });
+  }
+  if (Array.isArray(tool_urls)) {
+    tool_urls.forEach(t => {
+      stmts.push({
+        sql: 'UPDATE tool_urls SET base_url = ?, scope = ? WHERE tool_name = ?',
+        args: [t.base_url, t.scope ?? '', t.tool_name]
+      });
+    });
+  }
+  await db.batch(stmts);
+  await logAudit(db, req.user, 'UPDATE_POLICY', 'SLA & Tool URLs', 'Memperbarui konfigurasi Policy SLA dan Base URL');
   res.json({ ok: true });
-});
+}));
 
 // ============================================================
 // 5. Excel Import (Admin Only) & Export (All Authenticated Users)
 // ============================================================
-app.post('/api/excel/import', requireAuth, requireAdmin, upload.single('file'), (req, res) => {
+app.post('/api/excel/import', requireAuth, requireAdmin, upload.single('file'), asyncHandler(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Tidak ada file Excel yang diunggah.' });
   const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
   const sheetName = wb.SheetNames.includes('Data Input (Apps)') ? 'Data Input (Apps)' : wb.SheetNames[0];
   const sheet = wb.Sheets[sheetName];
   const rows = XLSX.utils.sheet_to_json(sheet, { range: 3, defval: '' });
 
-  const upsert = db.prepare(`
+  const sql = `
     INSERT INTO applications (app_id, domain, criticality, owner, server, db, network, uptime, metrics, event, log, trace, biz, rum)
-    VALUES (@app_id, @domain, @criticality, @owner, @server, @db, @network, @uptime, @metrics, @event, @log, @trace, @biz, @rum)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(app_id) DO UPDATE SET
       domain=excluded.domain, criticality=excluded.criticality, owner=excluded.owner,
       server=excluded.server, db=excluded.db, network=excluded.network, uptime=excluded.uptime,
       metrics=excluded.metrics, event=excluded.event, log=excluded.log, trace=excluded.trace,
       biz=excluded.biz, rum=excluded.rum, updated_at=CURRENT_TIMESTAMP
-  `);
+  `;
 
-  let imported = 0;
-  const tx = db.transaction(() => {
-    for (const r of rows) {
-      const appId = String(r['App ID'] || '').trim();
-      if (!appId) continue;
-      upsert.run({
-        app_id: appId,
-        domain: String(r['Domain'] || 'Supporting').trim(),
-        criticality: String(r['Criticality'] || 'Necessary').trim(),
-        owner: String(r['Owner / PIC'] || 'Tim SRE').trim(),
-        server: Number(r['Server']) === 1 ? 1 : 0,
-        db: Number(r['DB']) === 1 ? 1 : 0,
-        network: Number(r['Network']) === 1 ? 1 : 0,
-        uptime: Number(r['Uptime']) === 1 ? 1 : 0,
-        metrics: Number(r['Metrics']) === 1 ? 1 : 0,
-        event: Number(r['Event']) === 1 ? 1 : 0,
-        log: Number(r['Log']) === 1 ? 1 : 0,
-        trace: Number(r['Trace']) === 1 ? 1 : 0,
-        biz: Number(r['Biz']) === 1 ? 1 : 0,
-        rum: Number(r['RUM']) === 1 ? 1 : 0,
-      });
-      imported++;
-    }
-  });
-  tx();
-  logAudit(db, req.user, 'IMPORT_EXCEL', req.file.originalname || 'upload.xlsx', `Imported/Updated ${imported} apps`);
-  res.json({ ok: true, imported });
-});
+  const stmts = [];
+  for (const r of rows) {
+    const appId = String(r['App ID'] || '').trim();
+    if (!appId) continue;
+    stmts.push({
+      sql,
+      args: [
+        appId,
+        String(r['Domain'] || 'Supporting').trim(),
+        String(r['Criticality'] || 'Necessary').trim(),
+        String(r['Owner / PIC'] || 'Tim SRE').trim(),
+        Number(r['Server']) === 1 ? 1 : 0,
+        Number(r['DB']) === 1 ? 1 : 0,
+        Number(r['Network']) === 1 ? 1 : 0,
+        Number(r['Uptime']) === 1 ? 1 : 0,
+        Number(r['Metrics']) === 1 ? 1 : 0,
+        Number(r['Event']) === 1 ? 1 : 0,
+        Number(r['Log']) === 1 ? 1 : 0,
+        Number(r['Trace']) === 1 ? 1 : 0,
+        Number(r['Biz']) === 1 ? 1 : 0,
+        Number(r['RUM']) === 1 ? 1 : 0
+      ]
+    });
+  }
 
-app.get('/api/excel/export', requireAuth, (req, res) => {
-  const apps = getAllEnrichedApps();
+  await db.batch(stmts);
+  await logAudit(db, req.user, 'IMPORT_EXCEL', req.file.originalname || 'upload.xlsx', `Imported/Updated ${stmts.length} apps`);
+  res.json({ ok: true, imported: stmts.length });
+}));
+
+app.get('/api/excel/export', requireAuth, asyncHandler(async (req, res) => {
+  const apps = await getAllEnrichedApps();
   const data = apps.map(a => ({
     'App ID': a.app_id,
     'Domain': a.domain,
@@ -613,19 +651,19 @@ app.get('/api/excel/export', requireAuth, (req, res) => {
   res.setHeader('Content-Disposition', 'attachment; filename="Observability_Coverage_Export.xlsx"');
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.send(buf);
-});
+}));
 
 // ============================================================
 // 6. ADMIN MANAGEMENT CONSOLE: USERS, AUDIT LOGS, BACKUP (Admin Only)
 // ============================================================
-app.get('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
-  const rows = db.prepare(
+app.get('/api/admin/users', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const rows = await db.all(
     'SELECT id, username, full_name, role, is_active, created_at FROM users ORDER BY id ASC'
-  ).all();
-  res.json(rows);
-});
+  );
+  res.json(rows.map(u => ({ ...u, id: Number(u.id), is_active: Number(u.is_active) })));
+}));
 
-app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
+app.post('/api/admin/users', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const username = String(req.body?.username || '').trim().toLowerCase();
   const fullName = String(req.body?.full_name || '').trim();
   const role = req.body?.role === 'admin' ? 'admin' : 'viewer';
@@ -638,40 +676,42 @@ app.post('/api/admin/users', requireAuth, requireAdmin, (req, res) => {
     return res.status(400).json({ error: 'Username hanya boleh berisi huruf kecil, angka, titik, underscore, atau strip.' });
   }
 
-  const dup = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+  const dup = await db.get('SELECT id FROM users WHERE username = ?', [username]);
   if (dup) return res.status(409).json({ error: `Username "${username}" sudah digunakan.` });
 
-  const info = db.prepare(`
-    INSERT INTO users (username, full_name, role, password_hash, is_active)
-    VALUES (?, ?, ?, ?, 1)
-  `).run(username, fullName, role, hashPassword(password));
+  const info = await db.run(
+    `INSERT INTO users (username, full_name, role, password_hash, is_active) VALUES (?, ?, ?, ?, 1)`,
+    [username, fullName, role, hashPassword(password)]
+  );
 
-  logAudit(db, req.user, 'CREATE_USER', username, `Role=${role}, Name=${fullName}`);
-  const created = db.prepare(
-    'SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?'
-  ).get(info.lastInsertRowid);
-  res.status(201).json(created);
-});
+  await logAudit(db, req.user, 'CREATE_USER', username, `Role=${role}, Name=${fullName}`);
+  const created = await db.get(
+    'SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?',
+    [info.lastInsertRowid]
+  );
+  res.status(201).json({ ...created, id: Number(created.id), is_active: Number(created.is_active) });
+}));
 
-app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+app.put('/api/admin/users/:id', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const existing = await db.get('SELECT * FROM users WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'User tidak ditemukan.' });
 
   const b = req.body || {};
   const nextRole = b.role === 'admin' ? 'admin' : (b.role === 'viewer' ? 'viewer' : existing.role);
-  const nextActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : existing.is_active;
+  const nextActive = b.is_active !== undefined ? (b.is_active ? 1 : 0) : Number(existing.is_active);
   const nextName = b.full_name !== undefined && String(b.full_name).trim() ? String(b.full_name).trim() : existing.full_name;
 
-  if (existing.id === req.user.id && (nextRole !== 'admin' || nextActive !== 1)) {
+  if (Number(existing.id) === req.user.id && (nextRole !== 'admin' || nextActive !== 1)) {
     return res.status(400).json({ error: 'Tidak dapat menurunkan role atau menonaktifkan akun yang sedang Anda pakai.' });
   }
 
   if (existing.role === 'admin' && (nextRole !== 'admin' || nextActive !== 1)) {
-    const otherAdmins = db.prepare(
-      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?"
-    ).get(id).cnt;
-    if (otherAdmins === 0) {
+    const row = await db.get(
+      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+      [id]
+    );
+    if (Number(row?.cnt || 0) === 0) {
       return res.status(400).json({ error: 'Minimal harus ada satu akun Admin yang aktif.' });
     }
   }
@@ -680,68 +720,96 @@ app.put('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
     if (String(b.password).length < 6) {
       return res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
     }
-    db.prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ? WHERE id = ?')
-      .run(nextName, nextRole, nextActive, hashPassword(String(b.password)), id);
+    await db.run(
+      'UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ? WHERE id = ?',
+      [nextName, nextRole, nextActive, hashPassword(String(b.password)), id]
+    );
   } else {
-    db.prepare('UPDATE users SET full_name = ?, role = ?, is_active = ? WHERE id = ?')
-      .run(nextName, nextRole, nextActive, id);
+    await db.run(
+      'UPDATE users SET full_name = ?, role = ?, is_active = ? WHERE id = ?',
+      [nextName, nextRole, nextActive, id]
+    );
   }
 
-  logAudit(db, req.user, 'UPDATE_USER', existing.username, `Role=${nextRole}, Active=${nextActive}${b.password ? ', PasswordReset=yes' : ''}`);
-  const updated = db.prepare(
-    'SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?'
-  ).get(id);
-  res.json(updated);
-});
+  await logAudit(db, req.user, 'UPDATE_USER', existing.username, `Role=${nextRole}, Active=${nextActive}${b.password ? ', PasswordReset=yes' : ''}`);
+  const updated = await db.get(
+    'SELECT id, username, full_name, role, is_active, created_at FROM users WHERE id = ?',
+    [id]
+  );
+  res.json({ ...updated, id: Number(updated.id), is_active: Number(updated.is_active) });
+}));
 
-app.delete('/api/admin/users/:id', requireAuth, requireAdmin, (req, res) => {
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
   const id = Number(req.params.id);
-  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const existing = await db.get('SELECT * FROM users WHERE id = ?', [id]);
   if (!existing) return res.status(404).json({ error: 'User tidak ditemukan.' });
 
-  if (existing.id === req.user.id) {
+  if (Number(existing.id) === req.user.id) {
     return res.status(400).json({ error: 'Tidak dapat menghapus akun yang sedang digunakan login.' });
   }
   if (existing.role === 'admin') {
-    const otherAdmins = db.prepare(
-      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?"
-    ).get(id).cnt;
-    if (otherAdmins === 0) {
+    const row = await db.get(
+      "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+      [id]
+    );
+    if (Number(row?.cnt || 0) === 0) {
       return res.status(400).json({ error: 'Minimal harus tersisa satu Admin aktif.' });
     }
   }
 
-  db.prepare('DELETE FROM users WHERE id = ?').run(id);
-  logAudit(db, req.user, 'DELETE_USER', existing.username, `Role=${existing.role}`);
+  await db.run('DELETE FROM users WHERE id = ?', [id]);
+  await logAudit(db, req.user, 'DELETE_USER', existing.username, `Role=${existing.role}`);
   res.json({ ok: true });
-});
+}));
 
-app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (req, res) => {
-  const logs = db.prepare(
-    'SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200'
-  ).all();
-  res.json(logs);
-});
+app.get('/api/admin/audit-logs', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const logs = await db.all('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 200');
+  res.json(logs.map(l => ({ ...l, id: Number(l.id) })));
+}));
 
-app.get('/api/admin/export-json', requireAuth, requireAdmin, (req, res) => {
+app.get('/api/admin/export-json', requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const [apps, onboarding, slaPolicies, toolUrls, monthlyTrends] = await Promise.all([
+    db.all('SELECT * FROM applications ORDER BY app_id ASC'),
+    db.all('SELECT * FROM onboarding_items ORDER BY item_id ASC'),
+    db.all('SELECT * FROM sla_policies'),
+    db.all('SELECT * FROM tool_urls'),
+    db.all('SELECT * FROM monthly_trends ORDER BY period ASC')
+  ]);
+
   const snapshot = {
     exported_at: new Date().toISOString(),
     exported_by: req.user.username,
-    apps: db.prepare('SELECT * FROM applications ORDER BY app_id ASC').all().map(a => ({
+    apps: apps.map(a => ({
       ...a,
       tools: (() => { try { return JSON.parse(a.tools_json || '{}'); } catch (_) { return {}; } })()
     })),
-    onboarding: db.prepare('SELECT * FROM onboarding_items ORDER BY item_id ASC').all(),
-    sla_policies: db.prepare('SELECT * FROM sla_policies').all(),
-    tool_urls: db.prepare('SELECT * FROM tool_urls').all(),
-    monthly_trends: db.prepare('SELECT * FROM monthly_trends ORDER BY period ASC').all()
+    onboarding,
+    sla_policies: slaPolicies,
+    tool_urls: toolUrls,
+    monthly_trends: monthlyTrends
   };
 
-  logAudit(db, req.user, 'EXPORT_JSON', 'observability_backup.json', `Exported ${snapshot.apps.length} apps`);
+  await logAudit(db, req.user, 'EXPORT_JSON', 'observability_backup.json', `Exported ${snapshot.apps.length} apps`);
   res.setHeader('Content-Disposition', 'attachment; filename="observability_backup.json"');
   res.json(snapshot);
+}));
+
+app.use((err, req, res, next) => {
+  console.error('[API ERROR]', err);
+  res.status(500).json({ error: err.message || 'Internal Server Error' });
 });
 
-app.listen(PORT, () => {
-  console.log(`[API] Observability Backend running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  db.ensureInitialized()
+    .then(() => {
+      app.listen(PORT, () => {
+        console.log(`[API] Observability Backend running on http://localhost:${PORT}`);
+      });
+    })
+    .catch(err => {
+      console.error('[DB INIT ERROR]', err);
+      process.exit(1);
+    });
+}
+
+module.exports = app;

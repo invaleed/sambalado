@@ -24,10 +24,11 @@ function computeAppMetrics(row, policyMap, toolUrlMap) {
   const sum = COMPONENTS.reduce((acc, c) => acc + (Number(row[c.key]) === 1 ? 1 : 0), 0);
   const coverageScore = Math.round((sum / 10) * 1000) / 10; // percentage 0..100
 
-  const o0 = row.server === 1 && row.db === 1 && row.network === 1;
-  const o1 = o0 && row.uptime === 1;
-  const o2 = o1 && row.metrics === 1 && row.event === 1 && row.log === 1 && row.trace === 1;
-  const o3 = o2 && row.biz === 1 && row.rum === 1;
+  const isOn = k => Number(row[k]) === 1;
+  const o0 = isOn('server') && isOn('db') && isOn('network');
+  const o1 = o0 && isOn('uptime');
+  const o2 = o1 && isOn('metrics') && isOn('event') && isOn('log') && isOn('trace');
+  const o3 = o2 && isOn('biz') && isOn('rum');
 
   // Blind ONLY if NO monitoring at all across O-0..O-3 (sum === 0)
   let status = 'Partial (<O-0)';

@@ -7,7 +7,7 @@
     "frontend"
   ],
   "scripts": {
-    "build": "npm run build --workspace=frontend",
-    "start": "npm start --workspace=backend"
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix backend start"
   }
 }

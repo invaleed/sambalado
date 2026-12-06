@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck, Layers, ListTodo, Users, History, Database,
   Plus, Pencil, Trash2, Search, RefreshCw, Upload, Download,
-  FileJson, UserPlus, CheckSquare, X
+  UserPlus, CheckCircle2, X
 } from 'lucide-react';
 import { apiRequest, downloadProtectedFile } from '../api';
 import { StatusBadge, ComplianceBadge, AgingBadge } from './Badges';
@@ -391,7 +391,7 @@ export default function AdminConsoleView({
           {selectedIds.length > 0 && (
             <div className="bg-amber-950/20 border border-amber-500/30 rounded-xl p-3 flex flex-wrap items-center gap-3 text-xs">
               <span className="font-bold text-amber-300 flex items-center gap-1.5">
-                <CheckSquare className="w-4 h-4" /> {selectedIds.length} dipilih · Bulk Update:
+                <CheckCircle2 className="w-4 h-4" /> {selectedIds.length} dipilih · Bulk Update:
               </span>
               <select
                 value={bulkPatch.domain}
@@ -795,7 +795,7 @@ export default function AdminConsoleView({
                 }}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-xs font-semibold text-amber-300"
               >
-                <FileJson className="w-4 h-4" /> Download Full JSON Backup
+                <Database className="w-4 h-4" /> Download Full JSON Backup
               </button>
             </div>
           </div>
